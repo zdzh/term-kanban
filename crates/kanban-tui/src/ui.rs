@@ -2,7 +2,7 @@ use kanban_core::{ActionKind, ButtonKind, GroupButton};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::{App, Focus, Hit, Mode, MIN_COL_W};
+use crate::app::{App, Focus, Hit, Mode, PickerRow, MIN_COL_W};
 use crate::markdown;
 
 const SEL_BG: Color = Color::Rgb(26, 52, 66);
@@ -40,6 +40,9 @@ pub fn render(app: &mut App, f: &mut Frame) {
     }
     if app.prompt.is_some() {
         render_prompt(app, f, f.area());
+    }
+    if app.relation_picker.is_some() {
+        render_relation_picker(app, f, f.area());
     }
     render_toast(app, f);
 }
@@ -716,7 +719,7 @@ fn render_detail(app: &mut App, f: &mut Frame, area: Rect) {
         .borders(Borders::TOP)
         .border_style(Style::new().fg(if rel_focused { Color::Cyan } else { DIM }))
         .title(Span::styled(
-            " 关联 · r 新增 Enter 跳转 d 删除（父子） ",
+            " 关联 · r 打开分组下拉选卡 Enter 跳转 d 删除（父子） ",
             Style::new().fg(if rel_focused { Color::Cyan } else { DIM }),
         ));
     let rel_inner = rel_block.inner(rows[4]);
@@ -1287,7 +1290,7 @@ fn render_status(app: &App, f: &mut Frame, area: Rect) {
             "已拿起卡片 · hjkl 挪动 · Enter/m 放下 · Esc 取消".to_string()
         }
         Mode::Board => "g 分组设置 w 工作区 W 工作区总览 / 搜索 hjkl 移动 n 新建 space 勾选 Enter 详情 e 正文 m 拿起 a 归档 v 归档视图 A 归档分组 N 新分组 q 退出".to_string(),
-        Mode::Detail => "Tab 切焦点 · space 勾选/执行 · 1-9 跑动作 · t 子任务 · c/y 加动作 · e 正文 · Esc 返回".to_string(),
+        Mode::Detail => "Tab 切焦点 · Enter/space 勾选/执行/跳关联 · 1-9 跑动作 · t 子任务 · c/y 加动作 · e 正文 · Esc 返回".to_string(),
         Mode::Archive => "j/k 选择 · u 恢复 · x 彻底删除 · v 返回".to_string(),
         Mode::GroupSettings => {
             "Tab 切分区 · j/k 选 · Enter 编辑 · p 试跑 · a 新增 · d 删除 · J/K 排序 · T 切换 · Esc 返回"
@@ -1330,6 +1333,154 @@ fn render_prompt(app: &App, f: &mut Frame, area: Rect) {
         Span::styled("▌", Style::new().fg(Color::Cyan)),
     ]);
     f.render_widget(Paragraph::new(text), inner);
+}
+
+fn render_relation_picker(app: &mut App, f: &mut Frame, area: Rect) {
+    let Some(p) = &app.relation_picker else {
+        return;
+    };
+    let rows = p.rows();
+    let w = area.width.saturating_sub(10).min(64);
+    let w = w.max(area.width.min(24));
+    // 上下各留一行，别把底下的详情标题压成一条
+    let h = (rows.len() as u16 + 6).min(area.height.saturating_sub(4));
+    let h = h.max(area.height.min(6));
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(Span::styled(
+            " 关联到哪张卡 · ↑↓ 选 · ←→ 折叠 · Enter 确认 · Esc 取消 ",
+            Style::new().fg(Color::Cyan),
+        ));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if inner.height == 0 {
+        return;
+    }
+
+    // 筛选行：边打边缩，下拉列表的搜索框
+    let search = Line::from(vec![
+        Span::styled(" 筛选 ", Style::new().fg(DIM)),
+        Span::styled(p.query.clone(), Style::new().fg(Color::White)),
+        Span::styled("▌", Style::new().fg(Color::Cyan)),
+        Span::styled(
+            if p.query.is_empty() {
+                "  输入标题片段筛选".to_string()
+            } else {
+                format!(
+                    "  {} 张命中",
+                    rows.iter()
+                        .filter(|r| matches!(r, PickerRow::Card(..)))
+                        .count()
+                )
+            },
+            Style::new().fg(DIM),
+        ),
+    ]);
+    f.render_widget(
+        Paragraph::new(search),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    let list = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(2),
+    );
+    if list.height == 0 {
+        return;
+    }
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new("（没有可关联的卡片）").style(Style::new().fg(DIM)),
+            list,
+        );
+        return;
+    }
+
+    let view = list.height as usize;
+    let mut off = p.offset.min(rows.len().saturating_sub(view));
+    if p.sel < off {
+        off = p.sel;
+    }
+    if p.sel >= off + view {
+        off = p.sel + 1 - view;
+    }
+
+    let mut hits: Vec<(usize, Rect)> = Vec::new();
+    for (i, row) in rows.iter().enumerate().skip(off).take(view) {
+        let y = list.y + (i - off) as u16;
+        let row_area = Rect::new(list.x, y, list.width, 1);
+        hits.push((i, row_area));
+        let selected = i == p.sel;
+        let row_style = if selected {
+            Style::new().bg(SEL_BG)
+        } else {
+            Style::new()
+        };
+        let line = match *row {
+            PickerRow::Group(gi) => {
+                let g = &p.groups[gi];
+                let collapsed = !p.query.is_empty() || p.collapsed.contains(&g.id);
+                let marker = if collapsed || g.cards.is_empty() {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {marker} {} ", g.name),
+                        Style::new()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                            .patch(row_style),
+                    ),
+                    Span::styled(
+                        format!("{} 张", g.cards.len()),
+                        Style::new().fg(DIM).patch(row_style),
+                    ),
+                ])
+            }
+            PickerRow::Card(gi, ci) => {
+                let c = &p.groups[gi].cards[ci];
+                let mut spans = vec![
+                    Span::styled("     ", row_style),
+                    Span::styled(
+                        if c.done { "☑ " } else { "☐ " },
+                        Style::new()
+                            .fg(if c.done { Color::Green } else { Color::Gray })
+                            .patch(row_style),
+                    ),
+                    Span::styled(
+                        c.title.clone(),
+                        Style::new().fg(Color::White).patch(row_style),
+                    ),
+                ];
+                if c.done {
+                    spans.push(Span::styled(
+                        "  已完成",
+                        Style::new().fg(DIM).patch(row_style),
+                    ));
+                }
+                Line::from(spans)
+            }
+        };
+        paint_row(f, list.x, y, list.width, row_style, line);
+    }
+    for (row, rect) in hits {
+        app.hits.push(Hit::PickerRow { rect, row });
+    }
+    if let Some(p) = app.relation_picker.as_mut() {
+        p.offset = off;
+    }
 }
 
 fn render_toast(app: &App, f: &mut Frame) {

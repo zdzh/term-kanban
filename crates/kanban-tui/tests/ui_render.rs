@@ -345,6 +345,73 @@ fn detail_shows_relation_section() {
 }
 
 #[test]
+fn relation_picker_is_a_grouped_dropdown() {
+    let mut a = app();
+    let gid = a.groups[0].id;
+    a.store.create_card(gid, "父卡").unwrap();
+    let gid2 = a.groups[1].id;
+    a.store.create_card(gid2, "同组外的卡").unwrap();
+    a.refresh();
+
+    // 选中「父卡」进详情，再按 r 开选择器
+    press(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Char('r'));
+    let buf = draw(&mut a);
+    let lines = text(&buf);
+
+    assert!(has(&lines, "关联到哪张卡"), "{lines:#?}");
+    assert!(has(&lines, "筛选"), "选择器要有可输入的搜索行");
+    // 二级列表：分组标题 + 组内卡片，分组在卡片上面
+    let g1 = row_of(&lines, "待办").expect("缺第一个分组标题");
+    let g2 = row_of(&lines, "本周").expect("缺第二个分组标题");
+    let card = row_of(&lines, "同组外的卡").expect("缺候选卡片");
+    assert!(g1 < g2 && g2 < card, "分组-卡片层级不对: {lines:#?}");
+    // 自己不进候选：待办里只剩 0 张
+    assert!(has(&lines, "待办 0 张"), "自己不该被列出: {lines:#?}");
+    assert!(has(&lines, "本周 1 张"));
+
+    // 默认选中的就是第一张候选（整行高亮）
+    let sel_row = row_of(&lines, "同组外的卡").unwrap() as u16;
+    let highlighted = (0..W).any(|x| buf[(x, sel_row)].bg == SEL_BG);
+    assert!(highlighted, "选中的候选行应付上底色: {lines:#?}");
+
+    // 边打边筛：只留命中的分组
+    press(&mut a, KeyCode::Char('外'));
+    let lines = text(&draw(&mut a));
+    assert!(has(&lines, "同组外的卡"));
+    assert!(!has(&lines, "▾ 待办"), "无命中的分组应被藏起: {lines:#?}");
+}
+
+#[test]
+fn relation_picker_row_can_be_clicked() {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut a = app();
+    let gid = a.groups[0].id;
+    let parent = a.store.create_card(gid, "父卡").unwrap();
+    let target = a.store.create_card(gid, "被点的卡").unwrap();
+    a.refresh();
+
+    press(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Char('r'));
+    let lines = text(&draw(&mut a));
+    let row = row_of(&lines, "被点的卡").expect("候选卡应在屏幕上") as u16;
+
+    // 点中候选行即确认（命中区是渲染时登记的）
+    a.on_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: W / 2,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    assert!(a.relation_picker.is_none(), "点完应关掉选择器");
+    let rels = a.store.relations_from(parent).unwrap();
+    assert_eq!(rels.len(), 1);
+    assert_eq!(rels[0].to_card, target);
+}
+
+#[test]
 fn settings_panel_has_visible_section_separators() {
     let mut a = app();
     let gid = a.groups[0].id;

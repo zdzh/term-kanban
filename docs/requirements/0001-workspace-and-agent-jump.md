@@ -269,8 +269,8 @@ const SCHEMA_VERSION: i64 = 2;   // 用 PRAGMA user_version 记录
 | 看板 | `g` | 打开当前分组的设置面板 |
 | 看板 | `w` | 执行该组第一个「工作区」按钮（最常用，给个快捷键）|
 | 详情 | `Tab` | 焦点循环：子任务 → 动作 → **关联** |
-| 详情（关联焦点）| `r` | 添加关联（选目标卡片）|
-| 详情（关联焦点）| `Enter` | 跳到关联的卡片 |
+| 详情（关联焦点）| `r` | 添加关联（下拉列表：分组 → 卡片二级，打字筛选）|
+| 详情（关联焦点）| `Enter` `space` | 跳到关联的卡片（切分组 + 选中 + 开详情）|
 | 详情（关联焦点）| `d` | 删除选中的关联 |
 
 现有占用（勿冲突）：`h l j k H L Tab Enter Esc q n i space e m a A v N R < > Backspace 1-9 /` + 详情里的 `t c y T d J K PageUp PageDown`。

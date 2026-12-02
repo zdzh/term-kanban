@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use kanban_core::{
@@ -124,6 +124,77 @@ pub struct DetailState {
     pub workspace: Option<CardWorkspace>,
 }
 
+/// 关联选择器：一张下拉列表，按分组分成二级，选一张卡加父子关联。
+pub struct RelationPicker {
+    /// 关联的起点（当前详情卡）
+    pub from_card: i64,
+    /// 筛选词：只列标题命中的卡片
+    pub query: String,
+    /// 候选分组（已排除自己与已有关系的卡）
+    pub groups: Vec<PickerGroup>,
+    /// 被折叠的分组 id（有筛选词时一律展开）
+    pub collapsed: HashSet<i64>,
+    /// 选中项在 [`RelationPicker::rows`] 里的下标
+    pub sel: usize,
+    /// 列表滚动起点（渲染时按选中项算出来写回）
+    pub offset: usize,
+}
+
+pub struct PickerGroup {
+    pub id: i64,
+    pub name: String,
+    pub cards: Vec<PickerCard>,
+}
+
+pub struct PickerCard {
+    pub id: i64,
+    pub title: String,
+    pub done: bool,
+}
+
+/// 选择器里的一行：分组标题或某组里的一张卡。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerRow {
+    Group(usize),
+    Card(usize, usize),
+}
+
+impl RelationPicker {
+    /// 按当前折叠状态铺平成可上下走的一串行。
+    pub fn rows(&self) -> Vec<PickerRow> {
+        let filtering = !self.query.is_empty();
+        let mut out = Vec::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            out.push(PickerRow::Group(gi));
+            if !filtering && self.collapsed.contains(&g.id) {
+                continue;
+            }
+            for ci in 0..g.cards.len() {
+                out.push(PickerRow::Card(gi, ci));
+            }
+        }
+        out
+    }
+
+    pub fn selected(&self) -> Option<PickerRow> {
+        self.rows().get(self.sel).copied()
+    }
+
+    /// 列表里第一张卡的所在行（打开与改筛选词后落到这里，别停在标题行）。
+    fn first_card_row(&self) -> usize {
+        self.rows()
+            .iter()
+            .position(|r| matches!(r, PickerRow::Card(..)))
+            .unwrap_or(0)
+    }
+
+    pub fn group_of(&self, row: PickerRow) -> usize {
+        match row {
+            PickerRow::Group(gi) | PickerRow::Card(gi, _) => gi,
+        }
+    }
+}
+
 /// 分组设置面板的状态。
 pub struct SettingsState {
     pub group_id: i64,
@@ -175,7 +246,6 @@ pub enum PromptKind {
     GroupWorktreeRoot,
     GroupBranch,
     EntryField,
-    AddRelation,
 }
 
 pub struct Prompt {
@@ -198,7 +268,6 @@ impl Prompt {
             PromptKind::GroupWorktreeRoot => "worktree 根目录模板（留空用默认）",
             PromptKind::GroupBranch => "分支名模板（留空用默认）",
             PromptKind::EntryField => "编辑字段（Enter 确认 Esc 取消）",
-            PromptKind::AddRelation => "关联到哪张卡（输入编号或标题片段）",
         }
     }
 }
@@ -232,6 +301,11 @@ pub enum Hit {
     Column {
         rect: Rect,
         group: usize,
+    },
+    /// 关联选择器里的一行
+    PickerRow {
+        rect: Rect,
+        row: usize,
     },
 }
 
@@ -294,6 +368,8 @@ pub struct App {
     pub settings: Option<SettingsState>,
     pub workspaces: Option<WorkspacesState>,
     pub confirm: Option<Confirm>,
+    /// 按 `r` 打开的关联选择器（分组 → 卡片二级列表）
+    pub relation_picker: Option<RelationPicker>,
     pub entry: Option<EntryDraft>,
     /// 待执行的钩子（无需确认时由主循环取走执行）
     pub pending_hooks: Option<(i64, Vec<i64>)>,
@@ -335,6 +411,7 @@ impl App {
             settings: None,
             workspaces: None,
             confirm: None,
+            relation_picker: None,
             entry: None,
             pending_hooks: None,
             drag: None,
@@ -582,6 +659,9 @@ impl App {
         if self.prompt.is_some() {
             return self.on_prompt_key(key);
         }
+        if self.relation_picker.is_some() {
+            return self.on_picker_key(key);
+        }
         match self.mode {
             Mode::Board => self.on_board_key(key),
             Mode::Detail => self.on_detail_key(key),
@@ -666,24 +746,6 @@ impl App {
                     _ => (st.repo.clone(), st.worktree_root.clone(), text.clone()),
                 };
                 self.apply_settings_config(repo, root, branch);
-            }
-            PromptKind::AddRelation => {
-                let Some(d) = &self.detail else { return };
-                let from = d.card.id;
-                let Some(to) = self.resolve_card(&text) else {
-                    self.toast("没找到匹配的卡片");
-                    return;
-                };
-                match self
-                    .store
-                    .add_relation(from, to, kanban_core::RelationKind::ParentChild)
-                {
-                    Ok(_) => {
-                        self.toast("已添加父子关联");
-                        self.refresh_detail_after();
-                    }
-                    Err(e) => self.toast(e.to_string()),
-                }
             }
             PromptKind::NewCard => {
                 if text.is_empty() {
@@ -980,26 +1042,8 @@ impl App {
                     buf: String::new(),
                 })
             }
-            KeyCode::Char(' ') => {
-                let focus = self.detail.as_ref().map(|d| d.focus);
-                match focus {
-                    Some(Focus::Subtask) => self.toggle_subtask(),
-                    Some(Focus::Action) => {
-                        if let Some(id) = self.selected_action_id() {
-                            return Some(Effect::RunAction(id));
-                        }
-                    }
-                    Some(Focus::Relation) => return self.jump_to_selected_relation(),
-                    Some(Focus::Button) => return self.run_selected_group_button(),
-                    None => {}
-                }
-            }
-            KeyCode::Char('r') => {
-                self.prompt = Some(Prompt {
-                    kind: PromptKind::AddRelation,
-                    buf: String::new(),
-                })
-            }
+            KeyCode::Enter | KeyCode::Char(' ') => return self.activate_detail_focus(),
+            KeyCode::Char('r') => self.open_relation_picker(),
             KeyCode::Char('J') => self.shift_in_focus(1),
             KeyCode::Char('K') => self.shift_in_focus(-1),
             KeyCode::Char('d') => {
@@ -1072,6 +1116,23 @@ impl App {
                 }
             }
             _ => {}
+        }
+        None
+    }
+
+    /// Enter / space 在当前焦点上「激活」：勾子任务 / 跑动作 / 跳关联 / 跑分组按钮。
+    fn activate_detail_focus(&mut self) -> Option<Effect> {
+        let focus = self.detail.as_ref().map(|d| d.focus);
+        match focus {
+            Some(Focus::Subtask) => self.toggle_subtask(),
+            Some(Focus::Action) => {
+                if let Some(id) = self.selected_action_id() {
+                    return Some(Effect::RunAction(id));
+                }
+            }
+            Some(Focus::Relation) => return self.jump_to_selected_relation(),
+            Some(Focus::Button) => return self.run_selected_group_button(),
+            None => {}
         }
         None
     }
@@ -1374,6 +1435,9 @@ impl App {
     // ---------------- 鼠标 ----------------
 
     pub fn on_mouse(&mut self, ev: MouseEvent) -> Option<Effect> {
+        if self.relation_picker.is_some() {
+            return self.on_picker_mouse(ev);
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 let hit = *self.hit_at(ev.column, ev.row)?;
@@ -1418,6 +1482,8 @@ impl App {
                     Hit::Column { group, .. } => {
                         self.sel_g = group;
                     }
+                    // 选择器开着时走 on_picker_mouse，不会到这里
+                    Hit::PickerRow { .. } => {}
                 }
                 None
             }
@@ -1456,6 +1522,24 @@ impl App {
         }
     }
 
+    /// 选择器开着时鼠标只服务于它：滚轮上下、点击即确认。
+    fn on_picker_mouse(&mut self, ev: MouseEvent) -> Option<Effect> {
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(Hit::PickerRow { row, .. }) = self.hit_at(ev.column, ev.row).copied() {
+                    if let Some(p) = &mut self.relation_picker {
+                        p.sel = row;
+                    }
+                    self.activate_picker_row();
+                }
+            }
+            MouseEventKind::ScrollDown => self.move_picker_sel(1),
+            MouseEventKind::ScrollUp => self.move_picker_sel(-1),
+            _ => {}
+        }
+        None
+    }
+
     fn hit_at(&self, x: u16, y: u16) -> Option<&Hit> {
         self.hits.iter().rev().find(|h| {
             let r = match h {
@@ -1464,6 +1548,7 @@ impl App {
                 | Hit::Act { rect, .. }
                 | Hit::SubCheck { rect, .. }
                 | Hit::GroupBtn { rect, .. }
+                | Hit::PickerRow { rect, .. }
                 | Hit::Column { rect, .. } => *rect,
             };
             x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
@@ -1479,8 +1564,11 @@ impl App {
             Hit::Card { group, card, .. } => (group, Some(card)),
             Hit::Check { group, card, .. } => (group, Some(card)),
             Hit::Column { group, .. } => (group, None),
-            // 落在图标或子任务复选框上等于取消拖拽。
-            Hit::Act { .. } | Hit::SubCheck { .. } | Hit::GroupBtn { .. } => return,
+            // 落在图标、子任务复选框或选择器上等于取消拖拽。
+            Hit::Act { .. }
+            | Hit::SubCheck { .. }
+            | Hit::GroupBtn { .. }
+            | Hit::PickerRow { .. } => return,
         };
         // 已完成段不接受拖拽——改完成状态只能用勾选。
         if let Some(i) = target_idx {
@@ -1915,23 +2003,190 @@ impl App {
         }
     }
 
-    /// 按编号或标题片段找一张卡（关联输入框用）。
-    pub fn resolve_card(&self, query: &str) -> Option<i64> {
-        let q = query.trim();
-        if let Ok(id) = q.parse::<i64>() {
-            if self.store.card(id).is_ok() {
-                return Some(id);
+    // ---------------- 关联选择器 ----------------
+
+    /// `r`：打开下拉列表，按分组分二级列出可关联的卡。
+    fn open_relation_picker(&mut self) {
+        let Some(from) = self.detail.as_ref().map(|d| d.card.id) else {
+            return;
+        };
+        let groups = self.picker_groups(from, "");
+        let mut picker = RelationPicker {
+            from_card: from,
+            query: String::new(),
+            groups,
+            collapsed: HashSet::new(),
+            sel: 0,
+            offset: 0,
+        };
+        picker.sel = picker.first_card_row();
+        self.relation_picker = Some(picker);
+    }
+
+    /// 拼候选分组：跳过自己与已有关联的卡，再按筛选词过滤标题。
+    fn picker_groups(&self, from: i64, query: &str) -> Vec<PickerGroup> {
+        let mut skip = HashSet::from([from]);
+        for r in self.store.relations_from(from).unwrap_or_default() {
+            skip.insert(r.to_card);
+        }
+        for r in self.store.relations_to(from).unwrap_or_default() {
+            skip.insert(r.from_card);
+        }
+        let needle = query.trim().to_lowercase();
+        let mut out = Vec::new();
+        for g in self.store.groups(false, false).unwrap_or_default() {
+            let mut cards = Vec::new();
+            for c in self.store.cards_in_group(g.id, false).unwrap_or_default() {
+                if skip.contains(&c.id) {
+                    continue;
+                }
+                if !needle.is_empty() && !c.title.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                cards.push(PickerCard {
+                    id: c.id,
+                    title: c.title,
+                    done: c.done,
+                });
+            }
+            // 搜索时把没命中的分组整个藏起来，免得刷出一堆空标题
+            if cards.is_empty() && !needle.is_empty() {
+                continue;
+            }
+            out.push(PickerGroup {
+                id: g.id,
+                name: g.name,
+                cards,
+            });
+        }
+        out
+    }
+
+    /// 筛选词变了：重算分组，并把选中项挪到第一张卡上。
+    fn rebuild_picker(&mut self) {
+        let Some(p) = &self.relation_picker else {
+            return;
+        };
+        let (from, query) = (p.from_card, p.query.clone());
+        let groups = self.picker_groups(from, &query);
+        let mut picker = RelationPicker {
+            from_card: from,
+            query,
+            groups,
+            collapsed: p.collapsed.clone(),
+            sel: 0,
+            offset: 0,
+        };
+        picker.sel = picker.first_card_row();
+        self.relation_picker = Some(picker);
+    }
+
+    fn on_picker_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.relation_picker = None,
+            KeyCode::Enter => self.activate_picker_row(),
+            KeyCode::Up => self.move_picker_sel(-1),
+            KeyCode::Down => self.move_picker_sel(1),
+            KeyCode::PageUp => self.move_picker_sel(-8),
+            KeyCode::PageDown => self.move_picker_sel(8),
+            KeyCode::Left => self.toggle_picker_group(false),
+            KeyCode::Right | KeyCode::Tab => self.toggle_picker_group(true),
+            KeyCode::Backspace => {
+                if let Some(p) = &mut self.relation_picker {
+                    p.query.pop();
+                }
+                self.rebuild_picker();
+            }
+            KeyCode::Char('c') if ctrl => self.should_quit = true,
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(p) = &mut self.relation_picker {
+                    p.query.push(c);
+                }
+                self.rebuild_picker();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn move_picker_sel(&mut self, delta: i32) {
+        let Some(p) = &self.relation_picker else {
+            return;
+        };
+        let len = p.rows().len();
+        if len == 0 {
+            return;
+        }
+        let p = self.relation_picker.as_mut().unwrap();
+        p.sel = (p.sel as i32 + delta).clamp(0, len as i32 - 1) as usize;
+    }
+
+    /// Left 折叠当前组，Right/Tab 展开。选中项始终落到该组标题行。
+    fn toggle_picker_group(&mut self, expand: bool) {
+        let Some(p) = &self.relation_picker else {
+            return;
+        };
+        // 有筛选词时列表是「全展开」的，折叠没意义
+        if !p.query.is_empty() {
+            return;
+        }
+        let Some(row) = p.selected() else { return };
+        let gi = p.group_of(row);
+        let gid = p.groups[gi].id;
+        let p = self.relation_picker.as_mut().unwrap();
+        if expand {
+            p.collapsed.remove(&gid);
+        } else {
+            p.collapsed.insert(gid);
+        }
+        if let Some(i) = p.rows().iter().position(|r| *r == PickerRow::Group(gi)) {
+            p.sel = i;
+        }
+    }
+
+    /// Enter / 点击：落在标题行上折叠展开，落在卡上就加关联。
+    fn activate_picker_row(&mut self) {
+        let Some(p) = &self.relation_picker else {
+            return;
+        };
+        let Some(row) = p.selected() else { return };
+        match row {
+            PickerRow::Group(gi) => {
+                let gid = p.groups[gi].id;
+                let collapsed = p.collapsed.contains(&gid);
+                self.toggle_picker_group(collapsed);
+            }
+            PickerRow::Card(gi, ci) => {
+                let to = p.groups[gi].cards[ci].id;
+                self.add_relation_to(to);
             }
         }
-        if q.is_empty() {
-            return None;
+    }
+
+    /// 选中一张卡→加父子关联。关掉选择器，并把焦点落到新关联上，接着 Enter 就能跳过去。
+    fn add_relation_to(&mut self, to: i64) {
+        let Some(from) = self.detail.as_ref().map(|d| d.card.id) else {
+            self.relation_picker = None;
+            return;
+        };
+        match self
+            .store
+            .add_relation(from, to, kanban_core::RelationKind::ParentChild)
+        {
+            Ok(rel_id) => {
+                self.relation_picker = None;
+                self.toast("已添加父子关联 · Enter 跳过去");
+                self.refresh_detail_after();
+                if let Some(d) = &mut self.detail {
+                    d.focus = Focus::Relation;
+                    if let Some(i) = d.relations.iter().position(|(r, _, _)| r.id == rel_id) {
+                        d.sel_rel = i;
+                    }
+                }
+            }
+            Err(e) => self.toast(e.to_string()),
         }
-        let needle = q.to_lowercase();
-        self.cards
-            .iter()
-            .flatten()
-            .find(|c| c.title.to_lowercase().contains(&needle))
-            .map(|c| c.id)
     }
 
     /// 设置面板里改完配置后统一落库（先校验）。
@@ -2582,5 +2837,215 @@ mod feature_tests {
         let d = a.detail.as_ref().unwrap();
         assert_eq!(d.actions[0].id, first);
         assert_eq!(d.actions[1].id, first + 1);
+    }
+
+    // ---------------- 关联选择器 ----------------
+
+    /// 建一张卡在指定分组里，返回 id。
+    fn card_in_group(a: &mut App, group_idx: usize, title: &str) -> i64 {
+        let gid = a.groups[group_idx].id;
+        let id = a.store.create_card(gid, title).unwrap();
+        a.refresh();
+        id
+    }
+
+    /// 选中 id 对应的卡并打开详情（会先清掉筛选）。
+    fn open_detail_of(a: &mut App, id: i64) {
+        a.jump_to_card(id);
+        assert!(matches!(a.mode, Mode::Detail), "没进到详情");
+        assert_eq!(a.detail.as_ref().unwrap().card.id, id);
+    }
+
+    #[test]
+    fn relation_picker_lists_cards_grouped_and_hides_self() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        card_in_group(&mut a, 0, "同组卡");
+        card_in_group(&mut a, 1, "别的组卡");
+        open_detail_of(&mut a, parent);
+
+        a.on_key(key('r'));
+        let p = a.relation_picker.as_ref().expect("按 r 应打开选择器");
+        // 二级列表：分组标题在上，卡片缩在下面
+        let rows = p.rows();
+        assert_eq!(rows[0], PickerRow::Group(0));
+        assert!(matches!(rows[1], PickerRow::Card(0, 0)));
+        // 分组 2 没有卡也有标题；分组 1 的卡在它的标题下面
+        let g1 = rows
+            .iter()
+            .position(|r| *r == PickerRow::Group(1))
+            .expect("应有第二个分组的标题");
+        assert_eq!(rows[g1 + 1], PickerRow::Card(1, 0));
+        // 自己被排除
+        let titles: Vec<&str> = p
+            .groups
+            .iter()
+            .flat_map(|g| g.cards.iter().map(|c| c.title.as_str()))
+            .collect();
+        assert!(!titles.contains(&"父卡"), "不应列出自己: {titles:?}");
+        assert!(titles.contains(&"别的组卡"));
+        // 默认停在第一张卡上，而不是标题行
+        assert!(matches!(p.selected(), Some(PickerRow::Card(..))));
+    }
+
+    #[test]
+    fn relation_picker_filters_by_typed_text_and_enter_links() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        let target = card_in_group(&mut a, 1, "子卡B");
+        card_in_group(&mut a, 0, "子卡A");
+        open_detail_of(&mut a, parent);
+
+        a.on_key(key('r'));
+        type_text(&mut a, "B");
+        let p = a.relation_picker.as_ref().unwrap();
+        assert_eq!(p.query, "B");
+        // 没命中的分组整个藏起来
+        assert_eq!(p.groups.len(), 1);
+        assert_eq!(p.groups[0].name, "本周");
+        assert_eq!(p.groups[0].cards.len(), 1);
+
+        a.on_key(code(KeyCode::Enter));
+        assert!(a.relation_picker.is_none(), "选完后选择器应关掉");
+        let rels = a.store.relations_from(parent).unwrap();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels[0].to_card, target);
+        let d = a.detail.as_ref().unwrap();
+        assert_eq!(d.relations.len(), 1);
+        assert_eq!(d.relations[0].1, "子卡B");
+    }
+
+    #[test]
+    fn relation_picker_skips_cards_already_related() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        let child = card_in_group(&mut a, 0, "子卡");
+        a.store
+            .add_relation(parent, child, kanban_core::RelationKind::ParentChild)
+            .unwrap();
+        a.refresh();
+        open_detail_of(&mut a, parent);
+
+        a.on_key(key('r'));
+        let p = a.relation_picker.as_ref().unwrap();
+        let ids: Vec<i64> = p
+            .groups
+            .iter()
+            .flat_map(|g| g.cards.iter().map(|c| c.id))
+            .collect();
+        assert!(!ids.contains(&child), "已关联的卡不该再列: {ids:?}");
+        // 反向关联的对方也要排除
+        a.relation_picker = None;
+        open_detail_of(&mut a, child);
+        a.on_key(key('r'));
+        let ids: Vec<i64> = a
+            .relation_picker
+            .as_ref()
+            .unwrap()
+            .groups
+            .iter()
+            .flat_map(|g| g.cards.iter().map(|c| c.id))
+            .collect();
+        assert!(!ids.contains(&parent), "已是父卡的也不该再列: {ids:?}");
+    }
+
+    #[test]
+    fn relation_picker_groups_collapse_with_left_and_expand_with_right() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        card_in_group(&mut a, 0, "同组卡");
+        open_detail_of(&mut a, parent);
+
+        a.on_key(key('r'));
+        // 箭头下移 / 上移：列表里分组标题与卡片都能停
+        a.on_key(code(KeyCode::Down));
+        a.on_key(code(KeyCode::Up));
+        assert!(matches!(
+            a.relation_picker.as_ref().unwrap().selected(),
+            Some(PickerRow::Card(0, 0))
+        ));
+
+        // Left 折叠当前组，光标落到标题行
+        a.on_key(code(KeyCode::Left));
+        let p = a.relation_picker.as_ref().unwrap();
+        assert_eq!(p.selected(), Some(PickerRow::Group(0)));
+        assert!(!p.rows().iter().any(|r| matches!(r, PickerRow::Card(0, _))));
+
+        // Right 再展开
+        a.on_key(code(KeyCode::Right));
+        assert!(a
+            .relation_picker
+            .as_ref()
+            .unwrap()
+            .rows()
+            .iter()
+            .any(|r| matches!(r, PickerRow::Card(0, _))));
+
+        // Esc 关掉，什么都不落库
+        a.on_key(code(KeyCode::Esc));
+        assert!(a.relation_picker.is_none());
+        assert!(a.store.relations_from(parent).unwrap().is_empty());
+    }
+
+    // ---------------- 关联跳转 ----------------
+
+    #[test]
+    fn enter_on_relation_jumps_to_the_other_card() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        let child = card_in_group(&mut a, 1, "子卡");
+        a.store
+            .add_relation(parent, child, kanban_core::RelationKind::ParentChild)
+            .unwrap();
+        a.refresh();
+        open_detail_of(&mut a, parent);
+
+        // Tab 两次：子任务 → 动作 → 关联
+        a.on_key(code(KeyCode::Tab));
+        a.on_key(code(KeyCode::Tab));
+        assert_eq!(a.detail.as_ref().unwrap().focus, Focus::Relation);
+
+        a.on_key(code(KeyCode::Enter));
+        let d = a.detail.as_ref().expect("跳转后应该停在目标卡的详情里");
+        assert_eq!(d.card.id, child, "应跳到子卡");
+        assert_eq!(d.card.title, "子卡");
+        assert!(matches!(a.mode, Mode::Detail));
+        assert_eq!(a.groups[a.sel_g].name, "本周", "分组也要切过去");
+    }
+
+    #[test]
+    fn space_still_jumps_on_relation_focus() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        let child = card_in_group(&mut a, 0, "子卡");
+        a.store
+            .add_relation(parent, child, kanban_core::RelationKind::ParentChild)
+            .unwrap();
+        a.refresh();
+        open_detail_of(&mut a, parent);
+        a.on_key(code(KeyCode::Tab));
+        a.on_key(code(KeyCode::Tab));
+        a.on_key(key(' '));
+        assert_eq!(a.detail.as_ref().unwrap().card.id, child);
+    }
+
+    #[test]
+    fn newly_added_relation_is_selected_so_enter_jumps() {
+        let mut a = app();
+        let parent = card_in_group(&mut a, 0, "父卡");
+        let child = card_in_group(&mut a, 1, "子卡");
+        open_detail_of(&mut a, parent);
+
+        // 什么都不用按 Tab：加完就停在关联区的新条目上
+        a.on_key(key('r'));
+        type_text(&mut a, "子卡");
+        a.on_key(code(KeyCode::Enter));
+        let d = a.detail.as_ref().unwrap();
+        assert_eq!(d.focus, Focus::Relation, "加完焦点应落到关联区");
+        assert_eq!(d.sel_rel, 0);
+        assert_eq!(d.relations[0].0.to_card, child);
+
+        a.on_key(code(KeyCode::Enter));
+        assert_eq!(a.detail.as_ref().unwrap().card.id, child);
     }
 }
